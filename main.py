@@ -1,6 +1,7 @@
 import os
 import json
 import requests
+import cloudscraper
 from pathlib import Path
 from bs4 import BeautifulSoup
 
@@ -9,31 +10,13 @@ WEBHOOK = os.environ["DISCORD_NEWS_WEBHOOK"]
 URL = "https://www.tibia.com/news/?subtopic=latestnews"
 HISTORY_FILE = Path("seen_news.json")
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,*/*;q=0.8"
-    ),
-    "Accept-Language": "en-US,en;q=0.9,pt-BR;q=0.8",
-    "Referer": "https://www.tibia.com/",
-    "Upgrade-Insecure-Requests": "1",
-    "Connection": "keep-alive",
-}
-
 
 def download_news():
-    session = requests.Session()
-    session.headers.update(HEADERS)
+    scraper = cloudscraper.create_scraper(
+        browser={"browser": "chrome", "platform": "windows", "desktop": True}
+    )
 
-    # Acessa a página inicial primeiro para obter cookies de sessão, se necessário
-    session.get("https://www.tibia.com/", timeout=30)
-
-    response = session.get(URL, timeout=30)
+    response = scraper.get(URL, timeout=30)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
