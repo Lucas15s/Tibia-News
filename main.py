@@ -9,22 +9,37 @@ WEBHOOK = os.environ["DISCORD_NEWS_WEBHOOK"]
 URL = "https://www.tibia.com/news/?subtopic=latestnews"
 HISTORY_FILE = Path("seen_news.json")
 
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.9,pt-BR;q=0.8",
+    "Referer": "https://www.tibia.com/",
+    "Upgrade-Insecure-Requests": "1",
+    "Connection": "keep-alive",
+}
+
 
 def download_news():
-    response = requests.get(
-        URL,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TibiaNewsBot/1.0"
-        },
-        timeout=30,
-    )
+    session = requests.Session()
+    session.headers.update(HEADERS)
+
+    # Acessa a página inicial primeiro para obter cookies de sessão, se necessário
+    session.get("https://www.tibia.com/", timeout=30)
+
+    response = session.get(URL, timeout=30)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
     news_items = []
+    seen_ids_in_run = set()
 
-    # No site oficial do Tibia, cada notícia costuma aparecer em blocos/caixas
-    # com título, data e resumo. Vamos varrer os blocos principais e links de notícia.
     for box in soup.select("div.BoxContent"):
         title_el = box.find(["h2", "h3", "b"])
         link_el = box.find("a", href=True)
@@ -44,14 +59,16 @@ def download_news():
         else:
             full_url = URL
 
-        # Extrai um resumo curto do texto do bloco, removendo o título
         full_text = box.get_text(" ", strip=True)
         summary = full_text.replace(title, "", 1).strip()
         if len(summary) > 350:
             summary = summary[:347].rstrip() + "..."
 
         news_id = f"{title}|{full_url}"
+        if news_id in seen_ids_in_run:
+            continue
 
+        seen_ids_in_run.add(news_id)
         news_items.append({
             "id": news_id,
             "title": title,
@@ -59,12 +76,10 @@ def download_news():
             "summary": summary,
         })
 
-        # Evita duplicatas na mesma execução
-        if len({item["id"] for item in news_items}) < len(news_items):
-            news_items.pop()
-
     if not news_items:
-        raise RuntimeError("Nenhuma notícia encontrada. Verifique os seletores HTML do tibia.com.")
+        raise RuntimeError(
+            "Nenhuma notícia encontrada. Verifique os seletores HTML do tibia.com."
+        )
 
     return news_items
 
@@ -95,7 +110,6 @@ def main():
     news_items = download_news()
     seen = load_history()
 
-    # Primeira execução: salva o histórico atual sem spammar notícias antigas
     if seen is None:
         save_history({item["id"] for item in news_items})
         send_discord(
@@ -115,7 +129,6 @@ def main():
             f"🔗 {item['url']}"
         )
 
-        # Garante o limite de 2000 caracteres do Discord
         if len(message) > 2000:
             message = message[:1997] + "..."
 
