@@ -1,9 +1,8 @@
 
 import os
 import json
-import html
+import re
 import requests
-import cloudscraper
 
 from pathlib import Path
 from urllib.parse import urljoin
@@ -11,245 +10,130 @@ from bs4 import BeautifulSoup
 
 WEBHOOK = os.environ["DISCORD_NEWS_WEBHOOK"]
 
-URL = "https://www.tibia.com/news/?subtopic=latestnews"
+API_LATEST = "https://api.tibiadata.com/v5/news/latest"
+API_NEWS = "https://api.tibiadata.com/v5/news/id/{}"
+
 HISTORY_FILE = Path("seen_news.json")
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0"
-}
-
-def create_scraper():
-    return cloudscraper.create_scraper(
-        browser={
-            "browser": "chrome",
-            "platform": "windows",
-            "desktop": True
-        }
-    )
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Tibia-News-Discord-Bot/1.0"
+})
 
 
 def clean_text(text):
-    return " ".join(text.split()).strip()
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
 
 
-def absolute_url(url, base_url):
-    if not url:
-        return None
+def get_latest_news():
+    response = session.get(API_LATEST, timeout=30)
+    response.raise_for_status()
 
-    url = url.strip()
+    data = response.json()
+    news = data.get("news", [])
 
-    if url.startswith("//"):
-        return "https:" + url
+    if not isinstance(news, list):
+        raise RuntimeError("Formato inesperado da API de notícias.")
 
-    return urljoin(base_url, url)
-
-
-def extract_image(soup, base_url, content=None):
-    # Primeiro tenta encontrar a imagem oficial da notícia
-    for selector in [
-        'meta[property="og:image"]',
-        'meta[name="twitter:image"]'
-    ]:
-        element = soup.select_one(selector)
-
-        if element and element.get("content"):
-            return absolute_url(element["content"], base_url)
-
-    # Se não houver imagem Open Graph, procura no conteúdo
-    if content:
-        for image in content.find_all("img"):
-            src = (
-                image.get("src")
-                or image.get("data-src")
-            )
-
-            if src:
-                return absolute_url(src, base_url)
-
-    return None
+    return news
 
 
-def extract_news_details(scraper, news_url):
-    response = scraper.get(
-        news_url,
-        headers=HEADERS,
+def get_news_details(news_id):
+    response = session.get(
+        API_NEWS.format(news_id),
         timeout=30
     )
     response.raise_for_status()
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    data = response.json()
+    news = data.get("news", {})
 
-    # Remove elementos que não fazem parte da notícia
+    if not isinstance(news, dict):
+        raise RuntimeError(
+            f"Detalhes inválidos para a notícia {news_id}"
+        )
+
+    return news
+
+
+def extract_content(html_content, base_url):
+    soup = BeautifulSoup(html_content or "", "html.parser")
+
+    # Remove elementos desnecessários
     for element in soup.select(
-        "script, style, nav, footer, header, form, iframe"
+        "script, style, iframe, noscript"
     ):
         element.decompose()
 
-    # Procura o conteúdo principal da notícia
-    content = None
+    # Procura a imagem original da notícia
+    image_url = None
 
-    selectors = [
-        ".NewsBody",
-        ".NewsContent",
-        ".NewsText",
-        ".BoxContent",
-        "article",
-        "main"
-    ]
+    for img in soup.find_all("img"):
+        src = (
+            img.get("src")
+            or img.get("data-src")
+            or img.get("data-original")
+        )
 
-    for selector in selectors:
-        candidates = soup.select(selector)
+        if src:
+            candidate = urljoin(base_url, src)
 
-        if candidates:
-            candidate = max(
-                candidates,
-                key=lambda el: len(el.get_text(" ", strip=True))
-            )
-
-            if len(candidate.get_text(" ", strip=True)) > 80:
-                content = candidate
+            if candidate.startswith(("http://", "https://")):
+                image_url = candidate
                 break
 
     # Extrai o texto completo
-    description = ""
-
-    if content:
-        description = clean_text(
-            content.get_text(" ", strip=True)
-        )
-
-    # Tenta obter a descrição Open Graph
-    if not description:
-        meta = (
-            soup.select_one('meta[property="og:description"]')
-            or soup.select_one('meta[name="description"]')
-        )
-
-        if meta:
-            description = clean_text(
-                meta.get("content", "")
-            )
-
-    # Imagem da notícia
-    image = extract_image(
-        soup,
-        news_url,
-        content
+    text = clean_text(
+        soup.get_text(separator="\n", strip=True)
     )
 
-    # Data da notícia
-    date = ""
+    return text, image_url
 
-    for selector in [
-        "time",
-        ".NewsDate",
-        ".newsdate"
-    ]:
-        element = soup.select_one(selector)
 
-        if element:
-            date = clean_text(
-                element.get("datetime")
-                or element.get_text(" ", strip=True)
-            )
-            if date:
-                break
+def prepare_news(item):
+    news_id = item.get("id")
 
-    if not date:
-        meta_date = soup.select_one(
-            'meta[property="article:published_time"]'
-        )
+    if not news_id:
+        return None
 
-        if meta_date:
-            date = meta_date.get("content", "")
+    details = get_news_details(news_id)
+
+    title = (
+        details.get("title")
+        or item.get("news")
+        or item.get("title")
+        or "Nova notícia do Tibia"
+    )
+
+    original_url = (
+        details.get("url")
+        or item.get("url")
+        or "https://www.tibia.com/news/"
+    )
+
+    content_html = details.get("content", "")
+
+    description, image = extract_content(
+        content_html,
+        original_url
+    )
+
+    # Evita repetir o título no início da descrição
+    if description.startswith(title):
+        description = description[len(title):].strip()
 
     return {
-        "description": description[:4000],
-        "image": image,
-        "date": date
+        "id": str(news_id),
+        "title": title[:256],
+        "url": original_url,
+        "date": details.get("date") or item.get("date", ""),
+        "category": details.get("category") or item.get("category", ""),
+        "description": description,
+        "image": image
     }
-
-
-def download_news():
-    scraper = create_scraper()
-
-    response = scraper.get(URL, timeout=30)
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-
-    news_items = []
-    seen_ids_in_run = set()
-
-    for box in soup.select("div.BoxContent"):
-
-        title_el = box.find(["h2", "h3", "b"])
-        link_el = box.find("a", href=True)
-
-        if not title_el or not link_el:
-            continue
-
-        title = clean_text(
-            title_el.get_text(" ", strip=True)
-        )
-
-        if not title or len(title) < 4:
-            continue
-
-        full_url = absolute_url(
-            link_el["href"],
-            URL
-        )
-
-        if not full_url or "tibia.com" not in full_url:
-            continue
-
-        news_id = f"{title}|{full_url}"
-
-        if news_id in seen_ids_in_run:
-            continue
-
-        seen_ids_in_run.add(news_id)
-
-        # Abre a página individual da notícia
-        try:
-            details = extract_news_details(
-                scraper,
-                full_url
-            )
-        except Exception as error:
-            print(f"Erro ao abrir notícia {title}: {error}")
-
-            details = {
-                "description": clean_text(
-                    box.get_text(" ", strip=True)
-                ),
-                "image": None,
-                "date": ""
-            }
-
-        description = details["description"]
-
-        # Evita repetir o título na descrição
-        if description.startswith(title):
-            description = description[len(title):].strip()
-
-        news_items.append({
-            "id": news_id,
-            "title": title[:256],
-            "url": full_url,
-            "description": description[:4000],
-            "image": details["image"],
-            "date": details["date"]
-        })
-
-    if not news_items:
-        raise RuntimeError(
-            "Nenhuma notícia encontrada. "
-            "Verifique os seletores HTML do Tibia.com."
-        )
-
-    return news_items
 
 
 def load_history():
@@ -275,8 +159,8 @@ def send_discord(item):
         "title": item["title"],
         "url": item["url"],
         "description": (
-            item["description"]
-            or "Uma nova notícia foi publicada no Tibia!"
+            item["description"][:4096]
+            or "Uma nova notícia foi publicada no Tibia."
         ),
         "color": 0xE5A12A,
         "footer": {
@@ -284,19 +168,29 @@ def send_discord(item):
         }
     }
 
-    if item.get("image"):
+    if item["image"]:
         embed["image"] = {
             "url": item["image"]
         }
 
-    if item.get("date"):
-        embed["fields"] = [
-            {
-                "name": "Data da publicação",
-                "value": item["date"][:100],
-                "inline": True
-            }
-        ]
+    fields = []
+
+    if item["date"]:
+        fields.append({
+            "name": "Data",
+            "value": item["date"][:100],
+            "inline": True
+        })
+
+    if item["category"]:
+        fields.append({
+            "name": "Categoria",
+            "value": item["category"].capitalize()[:100],
+            "inline": True
+        })
+
+    if fields:
+        embed["fields"] = fields
 
     payload = {
         "username": "Tibia News",
@@ -313,21 +207,25 @@ def send_discord(item):
 
 
 def main():
-    news_items = download_news()
+    latest = get_latest_news()
 
     seen = load_history()
 
-    # Primeira execução: registra as notícias existentes
+    # Primeira execução: registra o histórico
     if seen is None:
         save_history({
-            item["id"] for item in news_items
+            str(item["id"])
+            for item in latest
+            if item.get("id") is not None
         })
 
         requests.post(
             WEBHOOK,
             json={
-                "content": "📰 **TIBIA NEWS BOT ATIVO!**\n"
-                           "Monitoramento de notícias oficiais iniciado."
+                "content": (
+                    "📰 **TIBIA NEWS BOT ATIVO!**\n"
+                    "Monitoramento via TibiaData iniciado."
+                )
             },
             timeout=30
         ).raise_for_status()
@@ -336,23 +234,28 @@ def main():
         return
 
     new_items = [
-        item for item in news_items
-        if item["id"] not in seen
+        item for item in latest
+        if str(item.get("id")) not in seen
+        and item.get("id") is not None
     ]
 
     for item in reversed(new_items):
-
         try:
-            send_discord(item)
+            news = prepare_news(item)
 
-            seen.add(item["id"])
+            if not news:
+                continue
+
+            send_discord(news)
+
+            seen.add(news["id"])
             save_history(seen)
 
-            print(f"Notícia enviada: {item['title']}")
+            print(f"Notícia enviada: {news['title']}")
 
         except Exception as error:
             print(
-                f"Erro ao enviar {item['title']}: {error}"
+                f"Erro na notícia {item.get('id')}: {error}"
             )
 
     if not new_items:
